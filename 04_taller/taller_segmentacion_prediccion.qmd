@@ -1,0 +1,168 @@
+---
+title: "Taller: segmentación y predicción de clientes"
+subtitle: "Toma de decisiones basada en datos"
+author: "Fernando Salcedo Mejía Eco, Ms"
+date: "2026-11-18"
+date-format: "MMMM [de] YYYY"
+lang: es
+format:
+  pdf:
+    documentclass: article
+    geometry: [left=1in, right=1in, top=1in, bottom=0.7in]
+    toc: false
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \usepackage{fancyhdr}
+        \usepackage{graphicx}
+        \setlength{\headheight}{1.4cm}
+        \addtolength{\topmargin}{-0.4cm}
+        \pagestyle{fancy}
+        \fancyhf{}
+        \fancyhead[L]{\includegraphics[height=1.1cm]{src/img/logo_etd.png}}
+        \fancyhead[R]{\includegraphics[height=1.1cm]{src/img/logo_utb.png}}
+        \renewcommand{\headrulewidth}{0.4pt}
+        \fancypagestyle{plain}{%
+          \fancyhf{}
+          \fancyhead[L]{\includegraphics[height=1.1cm]{src/img/logo_etd.png}}
+          \fancyhead[R]{\includegraphics[height=1.1cm]{src/img/logo_utb.png}}
+          \renewcommand{\headrulewidth}{0.4pt}
+        }
+        \usepackage{etoolbox}
+        \makeatletter
+        \patchcmd{\@maketitle}{\vskip 2em}{\vskip 0pt}{}{}
+        \renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-1.6ex \@plus -.4ex \@minus -.2ex}{0.6ex \@plus .2ex}{\normalfont\large\bfseries}}
+        \makeatother
+---
+
+# Contexto
+
+Una tienda en línea del Reino Unido vende artículos de regalo y decoración. Muchos de sus clientes son pequeños comercios que compran al por mayor. La tienda tiene el registro de todas sus ventas entre diciembre de 2010 y diciembre de 2011.
+
+El área de marketing quiere preparar la **temporada de fin de año**. Con la información disponible al **31 de agosto de 2011**, debe responder dos preguntas:
+
+1. **Segmentación:** ¿qué grupos de clientes existen según su comportamiento de compra y qué acción comercial conviene para cada uno?
+2. **Predicción:** ¿qué clientes **no volverán a comprar** entre septiembre y diciembre de 2011 (**fuga**)? Con esa predicción se decidirá a quién dirigir una campaña de retención.
+
+::: {.callout-note title="Instrucciones"}
+- Desarrolle el taller en un notebook en **R o en Python**, siguiendo los notebooks del curso.
+- Responda cada pregunta con texto, apoyándose en las tablas y gráficos que genere. Un resultado sin interpretación no se considera completo.
+- Use la semilla **112026** en todos los procesos aleatorios.
+- Entregue el archivo `.qmd` o `.ipynb` y el documento generado en HTML o PDF.
+- Trabajo en grupo de **máximo 5 estudiantes.**
+:::
+
+# Datos
+
+El archivo `data.csv` tiene una fila por cada **línea de factura**: un producto comprado por un cliente en una factura.
+
+| Variable | Descripción |
+|------|----------|
+| `InvoiceNo` | Número de la factura. Si empieza con `C`, la factura fue cancelada |
+| `StockCode` | Código del producto |
+| `Description` | Nombre del producto |
+| `Quantity` | Unidades compradas |
+| `InvoiceDate` | Fecha y hora de la factura, en formato mes/día/año hora:minuto |
+| `UnitPrice` | Precio unitario en libras esterlinas (GBP) |
+| `CustomerID` | Número único del cliente |
+| `Country` | País del cliente |
+
+# Parte 1. Preparación de los datos
+
+1. Lea el archivo y reporte cuántas filas tiene.
+2. Elimine las líneas que no sirven para analizar el comportamiento de compra:
+   a) sin `CustomerID`;
+   b) de facturas canceladas (`InvoiceNo` empieza con `C`);
+   c) con `Quantity` o `UnitPrice` menor o igual a cero.
+3. Convierta `InvoiceDate` en fecha y cree la variable `venta` = `Quantity` × `UnitPrice`.
+4. Reporte cuántas líneas, facturas y clientes quedan, y la primera y última fecha.
+
+# Parte 2. Análisis exploratorio
+
+1. Grafique las ventas totales por mes.
+2. Grafique las ventas de los 10 países con más ventas.
+3. Construya una tabla con los 10 productos (`Description`) con más ventas.
+
+**Preguntas.** ¿Cómo evolucionan las ventas durante el año y qué explica el comportamiento de los últimos meses? ¿Qué tan concentradas están las ventas por país? ¿Qué dicen los productos más vendidos sobre el tipo de cliente de la tienda? ¿Hay filas en esa tabla que no correspondan a productos?
+
+# Parte 3. Tabla de clientes al corte
+
+1. Separe las ventas en dos periodos: **hasta el 31 de agosto de 2011** (inclusive) y **después** de esa fecha.
+2. Con las ventas hasta el corte, construya una tabla con una fila por cliente y las variables:
+
+| Variable | Definición |
+|------|----------|
+| `recencia` | Días entre la última compra del cliente y la fecha de corte |
+| `frecuencia` | Número de facturas distintas del cliente |
+| `ticket_promedio` | Venta total del cliente / número de facturas |
+| `antiguedad` | Días entre la primera compra del cliente y la fecha de corte |
+| `productos` | Número de productos distintos (`StockCode`) que compró |
+| `pais` | `Reino Unido` u `Otro`, según el país del cliente |
+| `fuga` | `Fuga` si el cliente **no** compró después del corte; `Permanece` si sí compró |
+
+3. Revise la distribución de `ticket_promedio` y `frecuencia`. Elimine el 1 % de clientes con el ticket promedio más alto **o** la frecuencia más alta (los clientes por encima del percentil 99 de cualquiera de las dos variables).
+4. Calcule la tasa de fuga.
+
+**Preguntas.** ¿Por qué se eliminan los clientes extremos antes de aplicar k-means? ¿Qué haría la empresa con esos clientes? ¿Por qué las variables se calculan solo con las compras hasta el corte y no con todos los datos?
+
+# Parte 4. Segmentación RFM
+
+1. Estandarice `recencia`, `frecuencia` y `ticket_promedio`.
+2. Estime k-means para $k = 2, \dots, 8$ con 10 inicios aleatorios. Para cada $k$ guarde la inercia y la silueta promedio, y grafíquelas.
+3. Elija el número de grupos y justifique la elección.
+4. Estime el modelo final y construya el **perfil** de cada grupo: promedio de las variables RFM en sus unidades originales, número y porcentaje de clientes, y **tasa de fuga** del grupo.
+5. Asigne un nombre a cada grupo según su perfil.
+6. Grafique los segmentos en los planos recencia–frecuencia y frecuencia–ticket promedio.
+
+**Preguntas.** Describa a los clientes de cada segmento. ¿Qué segmento es el más grande y cuál tiene la mayor tasa de fuga? Proponga una acción comercial para cada segmento.
+
+# Parte 5. Predicción de la fuga
+
+Use como respuesta `fuga` (clase positiva: `Fuga`) y como predictores `recencia`, `frecuencia`, `ticket_promedio`, `antiguedad`, `productos`, `pais` y el **segmento** de la parte 4.
+
+1. Divida los clientes en 70 % para entrenamiento y 30 % para prueba, con partición estratificada por `fuga`.
+2. Estime un **logit** y calcule los *odds ratios*.
+3. Estime un **árbol de clasificación** con profundidad máxima 3 y al menos 150 clientes por nodo para dividir. Grafíquelo y escriba sus reglas.
+4. Estime un **random forest** con 300 árboles y al menos 20 clientes por hoja. Grafique la importancia de las variables.
+5. Con los datos de prueba, calcule para los tres modelos: exactitud, precisión, sensibilidad, especificidad, F1 y AUC. Presente la matriz de confusión del logit y las curvas ROC de los tres modelos.
+
+**Preguntas.** Interprete los *odds ratios* de `frecuencia`, de `productos` y de un segmento. ¿Por qué el *odds ratio* de `recencia` es cercano a 1 y aun así importa? Escriba en palabras dos reglas del árbol. ¿Qué variables son las más importantes según el random forest? ¿Qué modelo elegiría y por qué?
+
+# Parte 6. Decisión: campaña de retención
+
+La empresa planea una campaña de retención para la temporada de fin de año:
+
+- Contactar a un cliente (llamada y descuento) cuesta **GBP 20**.
+- Retener a un cliente que se iba a fugar vale **GBP 50**.
+
+Para un umbral $u$ se contacta a todos los clientes con probabilidad de fuga mayor o igual a $u$:
+
+$$
+\text{Beneficio}(u) = 50 \cdot VP(u) - 20 \cdot \left[VP(u) + FP(u)\right]
+$$
+
+1. Con el modelo elegido y los datos de prueba, calcule el beneficio para los umbrales 0,05, 0,06, …, 0,95 y grafíquelo.
+2. Encuentre el umbral óptimo.
+3. Compare en una tabla el número de clientes contactados y el beneficio de tres estrategias: contactar a todos, usar el umbral de 0,5 y usar el umbral óptimo.
+
+**Preguntas.** ¿A partir de qué probabilidad de fuga conviene contactar a un cliente? Compárela con el umbral óptimo. ¿Cuál de las tres estrategias recomienda? ¿Cómo cambiaría la decisión si retener a un cliente valiera GBP 100?
+
+# Parte 7. Informe para la gerencia
+
+Escriba un resumen de **máximo una página** para la gerencia de marketing, sin términos técnicos, que responda:
+
+1. ¿Qué segmentos de clientes tiene la tienda y qué acción recomienda para cada uno?
+2. ¿Qué tan bien se puede predecir la fuga y qué limitaciones tiene el análisis?
+3. ¿A quién debe dirigirse la campaña de retención y qué beneficio se espera?
+
+# Criterios de evaluación
+
+| Parte | Peso |
+|---|---|
+| 1. Preparación de los datos | 10 % |
+| 2. Análisis exploratorio | 10 % |
+| 3. Tabla de clientes al corte | 15 % |
+| 4. Segmentación RFM | 20 % |
+| 5. Predicción de la fuga | 20 % |
+| 6. Decisión: campaña de retención | 15 % |
+| 7. Informe para la gerencia | 10 % |

@@ -34,6 +34,14 @@ Notebooks de ejemplo, por tema y lenguaje:
 
 Los datos de los notebooks son simulados y están en [`03_prediccion_bi/datos/`](03_prediccion_bi/datos/). Se generan con el script [`simular_datos.R`](03_prediccion_bi/simular_datos.R).
 
+## 4. Taller
+
+| Material | Tipo |
+|---|---|
+| [Taller: segmentación y predicción de clientes](https://fersalme.github.io/toma-decisiones-datos/04_taller/taller_segmentacion_prediccion.pdf) | Enunciado (PDF) |
+
+Segmentación RFM con k-means y predicción de la fuga de clientes con logit, árbol y random forest, usando los datos de ventas de una tienda en línea en [`04_taller/datos/`](04_taller/datos/).
+
 ## Cómo generar los HTML
 
 Cada presentación y notebook es un archivo [Quarto](https://quarto.org/) (`.qmd`). Para generar su HTML, desde la carpeta del archivo:

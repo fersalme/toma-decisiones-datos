@@ -1,0 +1,540 @@
+---
+title: "Taller: segmentación y predicción de clientes — Desarrollo"
+subtitle: "Toma de decisiones basada en datos"
+author: "Fernando Salcedo Mejía Eco, Ms"
+date: "2026-11-18"
+date-format: "MMMM [de] YYYY"
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    embed-resources: true
+    code-tools: true
+    df-print: kable
+execute:
+  warning: false
+  message: false
+---
+
+Este documento desarrolla en R el **Taller: segmentación y predicción de clientes**. Las secciones siguen la numeración de las partes del taller.
+
+```{r}
+library(tidyverse)
+library(tidymodels)
+library(cluster)
+library(patchwork)
+library(rpart.plot)
+
+theme_set(theme_minimal(base_size = 13))
+options(digits = 3) # mostrar los resultados con 3 decimales
+```
+
+# Preparación de los datos
+
+## Lectura
+
+```{r}
+ventas_raw <- read_csv("datos/data.csv", show_col_types = FALSE)
+
+nrow(ventas_raw)
+head(ventas_raw)
+```
+
+## Limpieza
+
+Se eliminan las líneas que no sirven para analizar el comportamiento de compra de los clientes:
+
+- sin `CustomerID` (no se sabe quién compró);
+- de facturas canceladas (`InvoiceNo` empieza con `"C"`);
+- con cantidad o precio menor o igual a cero (devoluciones y ajustes).
+
+`InvoiceDate` viene como texto en formato mes/día/año hora:minuto (por ejemplo `"12/1/2010 8:26"`). `mdy_hm()` la convierte en fecha y hora, y `as.Date()` se queda solo con la fecha.
+
+```{r}
+ventas <- ventas_raw |>
+  filter(
+    !is.na(CustomerID),
+    !str_starts(InvoiceNo, "C"),
+    Quantity > 0,
+    UnitPrice > 0
+  ) |>
+  mutate(
+    fecha = as.Date(mdy_hm(InvoiceDate)),
+    venta = Quantity * UnitPrice
+  )
+
+tibble(
+  lineas = nrow(ventas),
+  facturas = n_distinct(ventas$InvoiceNo),
+  clientes = n_distinct(ventas$CustomerID),
+  primera_fecha = min(ventas$fecha),
+  ultima_fecha = max(ventas$fecha)
+)
+```
+
+Quedan `r format(nrow(ventas), big.mark = ".")` líneas de `r format(nrow(ventas_raw), big.mark = ".")`. La mayor pérdida se debe a las líneas sin cliente identificado.
+
+# Análisis exploratorio
+
+```{r}
+#| fig-width: 11
+#| fig-height: 4.5
+g_mes <- ventas |>
+  mutate(mes = floor_date(fecha, "month")) |>
+  group_by(mes) |>
+  summarise(venta = sum(venta) / 1000) |>
+  ggplot(aes(mes, venta)) +
+  geom_col(fill = "#790cee") +
+  labs(title = "Ventas por mes", x = NULL, y = "Miles de GBP")
+
+g_pais <- ventas |>
+  group_by(Country) |>
+  summarise(venta = sum(venta) / 1000) |>
+  slice_max(venta, n = 10) |>
+  ggplot(aes(venta, reorder(Country, venta))) +
+  geom_col(fill = "skyblue") +
+  labs(title = "Los 10 países con más ventas", x = "Miles de GBP", y = NULL)
+
+g_mes + g_pais
+```
+
+```{r}
+ventas |>
+  group_by(Description) |>
+  summarise(venta = sum(venta), unidades = sum(Quantity)) |>
+  slice_max(venta, n = 10)
+```
+
+**Respuestas:**
+
+- Las ventas son estables entre enero y agosto de 2011 y **crecen con fuerza de septiembre a noviembre**, la temporada previa a Navidad. Diciembre de 2011 se ve bajo solo porque los datos terminan el 9 de diciembre.
+- El **Reino Unido** concentra la gran mayoría de las ventas; los demás países pesan poco por separado.
+- Los productos que más venden son artículos de decoración y regalo de bajo precio vendidos en grandes cantidades, lo que sugiere que muchos clientes son **minoristas que compran al por mayor**. `POSTAGE` (envío) y `Manual` (ajustes manuales) no son productos, sino cargos de la factura.
+
+# Tabla de clientes al corte
+
+Fecha de corte: **31 de agosto de 2011**. Las variables se calculan con las compras hasta el corte. Las compras posteriores (septiembre a diciembre) definen la **fuga**: el cliente se fuga si no vuelve a comprar después del corte.
+
+```{r}
+corte <- as.Date("2011-08-31")
+
+ventas_antes <- filter(ventas, fecha <= corte)
+ventas_despues <- filter(ventas, fecha > corte)
+
+clientes <- ventas_antes |>
+  group_by(CustomerID) |>
+  summarise(
+    recencia = as.numeric(corte - max(fecha)),
+    frecuencia = n_distinct(InvoiceNo),
+    ticket_promedio = sum(venta) / n_distinct(InvoiceNo),
+    antiguedad = as.numeric(corte - min(fecha)),
+    productos = n_distinct(StockCode),
+    pais = if_else(first(Country) == "United Kingdom", "Reino Unido", "Otro")
+  ) |>
+  mutate(
+    pais = factor(pais, levels = c("Reino Unido", "Otro")),
+    fuga = if_else(CustomerID %in% ventas_despues$CustomerID, "Permanece", "Fuga"),
+    fuga = factor(fuga, levels = c("Permanece", "Fuga"))
+  )
+
+nrow(clientes)
+```
+
+## Clientes atípicos
+
+```{r}
+summary(select(clientes, recencia, frecuencia, ticket_promedio))
+```
+
+El ticket promedio y la frecuencia tienen valores extremos muy lejos de la mayoría (la mediana del ticket es cercana a GBP 285, pero el máximo supera los GBP 77.000). k-means usa distancias, así que unos pocos clientes extremos pueden formar grupos de uno o dos clientes. Se excluye el 1 % de clientes con el ticket promedio o la frecuencia más altos; en la práctica, esos clientes (grandes mayoristas) se gestionan de forma individual.
+
+```{r}
+clientes <- clientes |>
+  filter(
+    ticket_promedio <= quantile(ticket_promedio, 0.99),
+    frecuencia <= quantile(frecuencia, 0.99)
+  )
+
+nrow(clientes)
+summary(select(clientes, -CustomerID))
+```
+
+```{r}
+tasa_fuga <- mean(clientes$fuga == "Fuga")
+```
+
+Quedan `r format(nrow(clientes), big.mark = ".")` clientes. El `r round(tasa_fuga * 100, 1)` % no volvió a comprar entre septiembre y diciembre de 2011.
+
+**Respuestas:**
+
+- Los clientes extremos se eliminan porque k-means se basa en distancias: un cliente con un ticket cientos de veces mayor que el resto queda muy lejos de todos y "se roba" un grupo para él solo, lo que deja sin sentido la segmentación del resto.
+- Esos clientes no se descartan del negocio: son grandes cuentas que conviene gestionar de forma individual (ejecutivo de cuenta, condiciones especiales).
+- Las variables se calculan solo con las compras hasta el corte porque es la información que la empresa tiene **al momento de decidir**. Usar compras posteriores sería usar el futuro para predecir el futuro: el modelo parecería muy bueno, pero no se podría aplicar en la práctica.
+
+# Segmentación RFM
+
+## Estandarización
+
+```{r}
+variables_rfm <- c("recencia", "frecuencia", "ticket_promedio")
+
+X_rfm <- scale(clientes[variables_rfm])
+
+head(X_rfm)
+```
+
+## Número de grupos
+
+```{r}
+k_valores <- 2:8
+inercia <- numeric(length(k_valores))
+silueta <- numeric(length(k_valores))
+
+distancias <- dist(X_rfm) # distancias entre todos los clientes, para la silueta
+
+for (i in seq_along(k_valores)) {
+  set.seed(2026)
+  modelo <- kmeans(X_rfm, centers = k_valores[i], nstart = 10, iter.max = 50)
+  inercia[i] <- modelo$tot.withinss
+  silueta[i] <- mean(silhouette(modelo$cluster, distancias)[, "sil_width"])
+}
+
+seleccion_k <- tibble(k = k_valores, inercia = inercia, silueta = silueta)
+seleccion_k
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 4
+g_codo <- ggplot(seleccion_k, aes(k, inercia)) +
+  geom_line(color = "#790cee", linewidth = 1) +
+  geom_point(color = "#790cee", size = 2.5) +
+  labs(title = "Método del codo", x = "Número de grupos (k)", y = "Inercia")
+
+g_silueta <- ggplot(seleccion_k, aes(k, silueta)) +
+  geom_line(color = "#790cee", linewidth = 1) +
+  geom_point(color = "#790cee", size = 2.5) +
+  labs(
+    title = "Coeficiente de silueta",
+    x = "Número de grupos (k)",
+    y = "Silueta promedio"
+  )
+
+g_codo + g_silueta
+```
+
+```{r}
+k_optimo <- k_valores[which.max(silueta)]
+```
+
+**Respuesta:** el codo aparece en $k = `r k_optimo`$, que también tiene la silueta más alta (`r round(max(silueta), 2)`). Se eligen `r k_optimo` grupos.
+
+## Perfil de los segmentos
+
+```{r}
+set.seed(2026)
+kmeans_rfm <- kmeans(X_rfm, centers = k_optimo, nstart = 10, iter.max = 50)
+
+clientes$grupo <- kmeans_rfm$cluster
+
+perfil <- clientes |>
+  group_by(grupo) |>
+  summarise(
+    recencia = mean(recencia),
+    frecuencia = mean(frecuencia),
+    ticket_promedio = mean(ticket_promedio),
+    clientes = n(),
+    tasa_fuga = mean(fuga == "Fuga")
+  ) |>
+  mutate(pct_clientes = clientes / sum(clientes) * 100) |>
+  arrange(recencia)
+
+perfil
+```
+
+Los grupos se ordenan por recencia y se nombran según su perfil:
+
+```{r}
+perfil$segmento <- c("Leales", "Ocasionales", "Alto ticket", "En riesgo")
+
+clientes <- left_join(clientes, select(perfil, grupo, segmento), by = "grupo")
+clientes$segmento <- factor(clientes$segmento, levels = perfil$segmento)
+
+select(perfil, segmento, recencia, frecuencia, ticket_promedio, clientes, pct_clientes, tasa_fuga)
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 5
+colores <- c(
+  "Leales" = "#790cee",
+  "Ocasionales" = "skyblue",
+  "Alto ticket" = "orange",
+  "En riesgo" = "salmon"
+)
+
+g_recencia <- ggplot(clientes, aes(recencia, frecuencia, color = segmento)) +
+  geom_point(size = 1.2, alpha = 0.6) +
+  scale_color_manual(values = colores) +
+  labs(
+    title = "Recencia vs. frecuencia",
+    x = "Recencia (días)",
+    y = "Frecuencia (facturas)",
+    color = NULL
+  )
+
+g_ticket <- ggplot(clientes, aes(frecuencia, ticket_promedio, color = segmento)) +
+  geom_point(size = 1.2, alpha = 0.6) +
+  scale_color_manual(values = colores) +
+  labs(
+    title = "Frecuencia vs. ticket promedio",
+    x = "Frecuencia (facturas)",
+    y = "Ticket promedio (GBP)",
+    color = NULL
+  )
+
+g_recencia +
+  g_ticket +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+**Respuestas:**
+
+| Segmento | Perfil | Acción comercial sugerida |
+|---|---|---|
+| **Leales** | Compraron hace poco y muchas veces; casi no se fugan | Programa de fidelización y acceso anticipado a la colección de Navidad |
+| **Ocasionales** | El grupo más grande; compran pocas veces con ticket bajo | Venta cruzada y recordatorios para aumentar la frecuencia |
+| **Alto ticket** | Pocas compras, pero de valor muy alto | Atención personalizada y beneficios por volumen para que repitan |
+| **En riesgo** | Llevan meses sin comprar y compraron una o dos veces; la mayoría se fuga | Campaña de reactivación de bajo costo; si no responden, reducir inversión |
+
+La tasa de fuga cambia mucho entre segmentos: es mínima en los Leales y supera el 60 % en el segmento En riesgo. La segmentación ya da una primera idea de a quién dirigir una campaña de retención.
+
+# Predicción de la fuga
+
+## Entrenamiento y prueba
+
+Se eliminan `CustomerID` y `grupo` (repite la información de `segmento`).
+
+```{r}
+set.seed(2026)
+datos <- clientes |>
+  select(-CustomerID, -grupo)
+
+particion <- initial_split(datos, prop = 0.7, strata = fuga)
+entrenamiento <- training(particion)
+prueba <- testing(particion)
+
+tibble(
+  conjunto = c("Entrenamiento", "Prueba"),
+  clientes = c(nrow(entrenamiento), nrow(prueba)),
+  tasa_fuga = c(
+    mean(entrenamiento$fuga == "Fuga"),
+    mean(prueba$fuga == "Fuga")
+  )
+)
+```
+
+## Logit
+
+```{r}
+logit_fit <- logistic_reg() |>
+  fit(fuga ~ ., data = entrenamiento)
+
+odds_ratios <- tidy(logit_fit, exponentiate = TRUE, conf.int = TRUE)
+odds_ratios
+```
+
+**Respuesta:** cada factura adicional multiplica los *odds* de fuga por `r round(odds_ratios$estimate[odds_ratios$term == "frecuencia"], 2)`: los clientes que compran más seguido se fugan menos. Cada producto distinto adicional también reduce la fuga (`r round(odds_ratios$estimate[odds_ratios$term == "productos"], 3)`). El *odds ratio* de `recencia` se ve cercano a 1 porque mide el efecto de **un día**; en 90 días el efecto es $`r round(odds_ratios$estimate[odds_ratios$term == "recencia"], 4)`^{90} = `r round(odds_ratios$estimate[odds_ratios$term == "recencia"]^90, 2)`$. Los segmentos se comparan con los Leales.
+
+## Árbol de clasificación
+
+```{r}
+#| fig-width: 12
+#| fig-height: 6
+arbol_fit <- decision_tree(tree_depth = 3, min_n = 150, cost_complexity = 0) |>
+  set_mode("classification") |>
+  fit(fuga ~ ., data = entrenamiento)
+
+rpart.plot(
+  extract_fit_engine(arbol_fit),
+  type = 2,
+  extra = 104,
+  roundint = FALSE,
+  main = "Árbol de clasificación: fuga de clientes"
+)
+```
+
+```{r}
+rpart.rules(extract_fit_engine(arbol_fit), cover = TRUE, roundint = FALSE)
+```
+
+**Respuesta:** la primera pregunta del árbol es la frecuencia: los clientes con una o dos facturas se fugan mucho más. Entre ellos, los que llevan más tiempo sin comprar (recencia alta) tienen la mayor probabilidad de fuga.
+
+## Random forest
+
+```{r}
+set.seed(2026)
+bosque_fit <- rand_forest(trees = 300, min_n = 20) |>
+  set_engine("randomForest") |>
+  set_mode("classification") |>
+  fit(fuga ~ ., data = entrenamiento)
+
+bosque_fit
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4.5
+randomForest::varImpPlot(
+  extract_fit_engine(bosque_fit),
+  main = "Random forest: importancia de las variables"
+)
+```
+
+**Respuesta:** la recencia, la variedad de productos, el ticket promedio y la frecuencia son las variables más importantes; el país casi no aporta. Coincide con el logit y con el árbol: el comportamiento de compra predice la fuga, el país no.
+
+## Comparación de modelos
+
+```{r}
+predicciones <- bind_rows(
+  "Logit" = augment(logit_fit, new_data = prueba),
+  "Árbol" = augment(arbol_fit, new_data = prueba),
+  "Random forest" = augment(bosque_fit, new_data = prueba),
+  .id = "modelo"
+)
+
+mis_metricas <- metric_set(
+  accuracy,
+  precision,
+  sensitivity,
+  specificity,
+  f_meas,
+  roc_auc
+)
+
+predicciones |>
+  group_by(modelo) |>
+  mis_metricas(
+    truth = fuga,
+    estimate = .pred_class,
+    .pred_Fuga,
+    event_level = "second"
+  ) |>
+  pivot_wider(id_cols = modelo, names_from = .metric, values_from = .estimate)
+```
+
+```{r}
+#| fig-width: 5
+#| fig-height: 4
+pred_logit <- filter(predicciones, modelo == "Logit")
+
+conf_mat(pred_logit, truth = fuga, estimate = .pred_class) |>
+  autoplot(type = "heatmap")
+```
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+predicciones |>
+  group_by(modelo) |>
+  roc_curve(truth = fuga, .pred_Fuga, event_level = "second") |>
+  autoplot()
+```
+
+**Respuesta:** los tres modelos tienen un AUC parecido, cercano a 0.7. Se elige el **logit** porque predice igual de bien que los demás y es el más fácil de interpretar y explicar a la gerencia.
+
+# Decisión: campaña de retención
+
+- Contactar a un cliente cuesta **GBP 20**.
+- Retener a un cliente que se iba a fugar vale **GBP 50**.
+
+$$
+\text{Beneficio}(u) = 50 \cdot VP(u) - 20 \cdot \left[VP(u) + FP(u)\right]
+$$
+
+```{r}
+#| fig-width: 9
+#| fig-height: 5
+umbrales <- round(seq(0.05, 0.95, by = 0.01), 2)
+beneficio <- numeric(length(umbrales))
+contactados <- numeric(length(umbrales))
+
+for (i in seq_along(umbrales)) {
+  contactar <- pred_logit$.pred_Fuga >= umbrales[i]
+  vp <- sum(contactar & pred_logit$fuga == "Fuga")
+  contactados[i] <- sum(contactar)
+  beneficio[i] <- 50 * vp - 20 * sum(contactar)
+}
+
+umbral_optimo <- umbrales[which.max(beneficio)]
+
+# Contactar a todos los clientes
+beneficio_todos <- 50 * sum(pred_logit$fuga == "Fuga") - 20 * nrow(pred_logit)
+
+ggplot(
+  tibble(umbral = umbrales, beneficio = beneficio),
+  aes(umbral, beneficio)
+) +
+  geom_line(color = "#790cee", linewidth = 1.2) +
+  geom_vline(xintercept = umbral_optimo, color = "red", linetype = "dashed") +
+  geom_vline(xintercept = 0.5, color = "gray50", linetype = "dotted") +
+  labs(
+    title = "Beneficio de la campaña según el umbral de decisión (logit)",
+    subtitle = "Rojo: umbral óptimo. Gris: umbral por defecto de 0.5",
+    x = "Umbral de probabilidad de fuga",
+    y = "Beneficio neto (GBP)"
+  )
+```
+
+```{r}
+tibble(
+  estrategia = c("Contactar a todos", "Umbral 0.5", "Umbral óptimo"),
+  umbral = c(NA, 0.5, umbral_optimo),
+  clientes_contactados = c(
+    nrow(pred_logit),
+    contactados[umbrales == 0.5],
+    contactados[umbrales == umbral_optimo]
+  ),
+  beneficio = c(beneficio_todos, beneficio[umbrales == 0.5], max(beneficio))
+)
+```
+
+**Respuesta:** el umbral óptimo es `r umbral_optimo`. Contactar a un cliente conviene si su probabilidad de fuga $p$ cumple $50p - 20 > 0$, es decir, $p > 0.4$; el umbral óptimo queda cerca de ese valor. El modelo con el umbral óptimo genera más beneficio que contactar a todos y que usar el umbral de 0.5, por lo que se recomienda el umbral óptimo.
+
+Si retener a un cliente valiera **GBP 100**, se repite el cálculo cambiando 50 por 100:
+
+```{r}
+beneficio_100 <- numeric(length(umbrales))
+
+for (i in seq_along(umbrales)) {
+  contactar <- pred_logit$.pred_Fuga >= umbrales[i]
+  vp <- sum(contactar & pred_logit$fuga == "Fuga")
+  beneficio_100[i] <- 100 * vp - 20 * sum(contactar)
+}
+
+umbral_optimo_100 <- umbrales[which.max(beneficio_100)]
+
+tibble(
+  estrategia = c("Contactar a todos", "Umbral óptimo"),
+  umbral = c(NA, umbral_optimo_100),
+  clientes_contactados = c(
+    nrow(pred_logit),
+    contactados[umbrales == umbral_optimo_100]
+  ),
+  beneficio = c(
+    100 * sum(pred_logit$fuga == "Fuga") - 20 * nrow(pred_logit),
+    max(beneficio_100)
+  )
+)
+```
+
+**Respuesta:** ahora conviene contactar a un cliente si $100p - 20 > 0$, es decir, $p > 0.2$. El umbral óptimo baja a `r umbral_optimo_100` y se contacta a muchos más clientes. Como la tasa de fuga (`r round(tasa_fuga * 100)` %) está muy por encima de 0.2, contactar a casi todos se vuelve rentable y el modelo aporta poco frente a contactar a todos. Cuanto más vale retener a un cliente, más bajo es el umbral.
+
+# Informe para la gerencia
+
+- **Segmentos.** La tienda tiene `r k_optimo` segmentos: Leales (compran seguido y casi no se fugan), Ocasionales (el grupo más grande, de baja frecuencia), Alto ticket (pocas compras de gran valor) y En riesgo (llevan meses sin comprar y la mayoría se fuga). Cada uno requiere una acción distinta (tabla de la sección 4).
+- **Predicción.** La fuga se puede predecir con un AUC cercano a 0.7. La frecuencia, la recencia y la variedad de productos comprados son las variables más importantes. El modelo es útil pero no perfecto: solo observa nueve meses de historia y no conoce el contexto de cada cliente.
+- **Decisión.** Se recomienda contactar a los clientes con probabilidad de fuga mayor o igual a `r umbral_optimo`. En el conjunto de prueba eso significa `r contactados[umbrales == umbral_optimo]` de `r nrow(pred_logit)` clientes y un beneficio de GBP `r format(max(beneficio), big.mark = ".")`, frente a GBP `r format(beneficio_todos, big.mark = ".")` si se contacta a todos.
